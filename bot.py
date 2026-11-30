@@ -39,7 +39,7 @@ MIN_AD_SECONDS = 10   # a reward link used faster than this is rejected
 DEFAULTS = {
     "bot_name": "🔥 FAST SERVICE BOT",
     "welcome": "Welcome {name}, please select an option from the menu.",
-    "ref_bonus": "1", "min_withdraw": "50",
+    "ref_bonus": "1", "min_withdraw": "20",
     "support": "@your_support_username", "bot_on": "1",
     "ad_reward": "0.10",     # TK per ad watched
     "ad_limit": "20",        # max ads per user per day
@@ -47,6 +47,9 @@ DEFAULTS = {
 }
 for k, v in DEFAULTS.items():
     db.execute("INSERT OR IGNORE INTO settings VALUES(?,?)", (k, v))
+db.commit()
+# one-time update: old default minimum withdraw 50 -> 20 (only if it was never changed)
+db.execute("UPDATE settings SET value='20' WHERE key='min_withdraw' AND value='50'")
 db.commit()
 
 def S(key):
