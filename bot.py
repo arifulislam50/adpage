@@ -5,7 +5,7 @@ Features: category menu, wallet, referral, withdraw, full control from inside th
 Install:    pip install "python-telegram-bot==21.*"
 Run:       python bot.py
 """
-import sqlite3, time, datetime
+import sqlite3, time, datetime, secrets
 from telegram import (Update, ReplyKeyboardMarkup, KeyboardButton, WebAppInfo,
                       InlineKeyboardButton as B, InlineKeyboardMarkup as M)
 from telegram.ext import (ApplicationBuilder, CommandHandler, MessageHandler,
@@ -32,7 +32,10 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS ad_views(
     user_id INTEGER, day TEXT, count INTEGER DEFAULT 0, last_ts REAL DEFAULT 0,
     PRIMARY KEY(user_id, day));
+CREATE TABLE IF NOT EXISTS ad_nonces(
+    nonce TEXT PRIMARY KEY, user_id INTEGER, ts REAL, used INTEGER DEFAULT 0);
 """)
+MIN_AD_SECONDS = 10   # a reward link used faster than this is rejected
 DEFAULTS = {
     "bot_name": "🔥 FAST SERVICE BOT",
     "welcome": "Welcome {name}, please select an option from the menu.",
@@ -63,11 +66,8 @@ def is_admin(uid): return uid in ADMIN_IDS
 
 # ================= KEYBOARDS =================
 def main_menu():
-    # The ad button must be a keyboard WebApp button so the page can report back
-    ad_btn = (KeyboardButton("🎬 WATCH AD & EARN", web_app=WebAppInfo(url=WEBAPP_URL))
-              if WEBAPP_URL.startswith("https://") else "🎬 WATCH AD & EARN")
     return ReplyKeyboardMarkup(
-        [[ad_btn], ["🛒 SERVICES", "📊 STATUS"], ["👥 INVITE FRIEND", "💳 WALLET"], ["💬 SUPPORT"]],
+        [["🎬 WATCH AD & EARN"], ["🛒 SERVICES", "📊 STATUS"], ["👥 INVITE FRIEND", "💳 WALLET"], ["💬 SUPPORT"]],
         resize_keyboard=True)
 
 def today():
@@ -130,6 +130,8 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             except Exception: pass
         db.execute("INSERT INTO users(id,name,referred_by) VALUES(?,?,?)", (u.id, u.first_name, ref))
         db.commit()
+    if ctx.args and ctx.args[0].startswith("ad_"):
+        return await give_ad_reward(update, ctx, ctx.args[0][3:])
     await update.message.reply_text(
         f"{S('bot_name')}\n\n" + S("welcome").replace("{name}", u.first_name),
         reply_markup=main_menu())
@@ -167,12 +169,7 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if text == "🎬 WATCH AD & EARN":
-        count, _ = ad_status(uid)
-        return await update.message.reply_text(
-            f"🎬 Watch ads and earn {float(S('ad_reward')):g} TK per ad.\n"
-            f"Today: {count}/{S('ad_limit')}\n\n"
-            + ("⚠️ Ad page is not set up yet." if not WEBAPP_URL.startswith("https://")
-               else "Tap the button again to open the ad page."))
+        return await ad_menu(update, ctx)
     if text == "🛒 SERVICES":
         if not categories():
             return await update.message.reply_text("No items available yet.")
@@ -201,6 +198,52 @@ def wd_kb(wid):
     return M([[B("✅ Paid", callback_data=f"wd|ok|{wid}"), B("❌ Reject", callback_data=f"wd|no|{wid}")]])
 
 # ================= AD REWARD =================
+async def ad_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    count, last = ad_status(uid)
+    limit, cooldown = int(float(S("ad_limit"))), float(S("ad_cooldown"))
+    head = f"🎬 Earn {float(S('ad_reward')):g} TK per ad\n📊 Today: {count}/{limit}\n\n"
+    if not WEBAPP_URL.startswith("https://"):
+        return await update.message.reply_text(head + "⚠️ Ad page is not set up yet.")
+    if count >= limit:
+        return await update.message.reply_text(head + "⛔ Daily limit reached. Come back tomorrow!")
+    wait = int(cooldown - (time.time() - last))
+    if wait > 0:
+        return await update.message.reply_text(head + f"⏳ Please wait {wait} seconds.")
+    nonce = secrets.token_hex(8)
+    db.execute("INSERT INTO ad_nonces(nonce,user_id,ts) VALUES(?,?,?)", (nonce, uid, time.time()))
+    db.commit()
+    me = await ctx.bot.get_me()
+    url = f"{WEBAPP_URL}?n={nonce}&b={me.username}"
+    await update.message.reply_text(
+        head + "👇 Tap the button, watch the full ad, then come back here.",
+        reply_markup=M([[B("▶ WATCH AD", web_app=WebAppInfo(url=url))]]))
+
+async def give_ad_reward(update: Update, ctx: ContextTypes.DEFAULT_TYPE, nonce):
+    uid = update.effective_user.id
+    msg = update.effective_message
+    row = db.execute("SELECT user_id,ts,used FROM ad_nonces WHERE nonce=?", (nonce,)).fetchone()
+    if not row or row[0] != uid or row[2]:
+        return await msg.reply_text("❌ This reward link is invalid or already used.", reply_markup=main_menu())
+    age = time.time() - row[1]
+    if age < MIN_AD_SECONDS or age > 1800:
+        return await msg.reply_text("❌ Reward not accepted. Please watch the full ad.", reply_markup=main_menu())
+    db.execute("UPDATE ad_nonces SET used=1 WHERE nonce=?", (nonce,))
+    db.commit()
+    count, _ = ad_status(uid)
+    limit = int(float(S("ad_limit")))
+    if count >= limit:
+        return await msg.reply_text(f"⛔ Daily limit reached ({limit} ads).", reply_markup=main_menu())
+    reward = float(S("ad_reward"))
+    db.execute("""INSERT INTO ad_views(user_id,day,count,last_ts) VALUES(?,?,1,?)
+                  ON CONFLICT(user_id,day) DO UPDATE SET count=count+1, last_ts=excluded.last_ts""",
+               (uid, today(), time.time()))
+    db.commit()
+    add_balance(uid, reward)
+    await msg.reply_text(
+        f"✅ +{reward:g} TK added!\n💳 Balance: {get_user(uid)[2]:.2f} TK\n🎬 Today: {count + 1}/{limit}",
+        reply_markup=main_menu())
+
 async def on_webapp_data(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     """The ad page sends 'ad_done' here after the user finished the ad."""
     uid = update.effective_user.id

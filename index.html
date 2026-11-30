@@ -30,12 +30,20 @@
 
   const tg = window.Telegram.WebApp;
   tg.ready(); tg.expand();
+  const q = new URLSearchParams(location.search);
+  const NONCE = q.get("n");
+  const BOT = q.get("b");
   const btn = document.getElementById("btn");
   const msg = document.getElementById("msg");
 
   let ad = null;
-  try { ad = window.Adsgram.init({ blockId: BLOCK_ID }); }
-  catch (e) { msg.textContent = "⚠️ Ad system failed to load. Try again later."; btn.disabled = true; }
+  if (!NONCE || !BOT) {
+    msg.textContent = "⚠️ Please open this page from the bot's WATCH AD button.";
+    btn.disabled = true;
+  } else {
+    try { ad = window.Adsgram.init({ blockId: BLOCK_ID }); }
+    catch (e) { msg.textContent = "⚠️ Ad system failed to load. Try again later."; btn.disabled = true; }
+  }
 
   btn.onclick = () => {
     if (!ad) return;
@@ -44,8 +52,10 @@
     ad.show()
       .then((result) => {
         if (result && result.done) {
-          msg.textContent = "✅ Done! Sending your reward...";
-          tg.sendData("ad_done");   // tells the bot to add the reward; closes the page
+          msg.textContent = "✅ Done! Taking you back to claim your reward...";
+          // Opens the bot with a one-time reward code; the bot checks it and adds the reward
+          tg.openTelegramLink("https://t.me/" + BOT + "?start=ad_" + NONCE);
+          setTimeout(() => tg.close(), 800);
         } else {
           msg.textContent = "❌ Ad was skipped. Watch the full ad to earn.";
           btn.disabled = false;
